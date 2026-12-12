@@ -19,7 +19,10 @@ python src/train_baseline.py --run T4_supervised --supervised
      SUP_EPISODES_DROP with drop FINETUNE_DROP_PROB (50 steps each); label of a state = a*(location, drop mask) of
      its step (location / mask are not network inputs).
   3. per seed: model.MLPNetwork (33-256-256-128-30 logits), cross-entropy, AdamW (AMSGrad) lr LR, batch BATCH_SIZE,
-     --epochs epochs, no validation: the last epoch is saved.
+     --epochs epochs (default 150), no validation: the last epoch is saved.
+  Choosing --epochs: --holdout also collects held-out states of the train split (same procedure, seed + HOLDOUT_SEED,
+  other random draws; data/val is not used), logs their loss / accuracy each epoch and saves no model:
+python src/train_baseline.py --run T4_supervised --supervised --holdout --epochs 300
 
 Seeds: --seeds, default 0-4 (baselines). Outputs as train.py: runs/NAME/models/policy_net[_ft]_seed<s>.pth (T4: only
 policy_net_ft_seed<s>.pth, the final classifier), runs/NAME/log/.
@@ -48,6 +51,7 @@ from train import Trainer, model_paths, set_seed
 BASELINE_SEEDS = [0, 1, 2, 3, 4]
 SUP_EPISODES_NODROP = EPISODES             # 500, as Stage 1
 SUP_EPISODES_DROP = FINETUNE_EPISODES      # 300, as Stage 2
+HOLDOUT_SEED = 1000                        # --holdout: held-out states of training seed s use seed s + HOLDOUT_SEED
 
 
 def build_net(kind, action_list, device):
@@ -98,8 +102,8 @@ class BaselineTrainer(Trainer):
         self.optimizer.step()
 
 
-def open_log(run, seed):
-    stamp = f"train_seed{seed}_{datetime.now():%Y%m%d_%H%M%S}"
+def open_log(run, seed, prefix='train'):
+    stamp = f"{prefix}_seed{seed}_{datetime.now():%Y%m%d_%H%M%S}"
     log_dir = run_dir(run, 'log')
     f = open(os.path.join(log_dir, f"{stamp}.txt"), 'w', encoding='utf-8')
 
@@ -217,11 +221,14 @@ def collect_states(seed, labels, log):
     return np.array(X, dtype=np.float32), np.array(y, dtype=np.int64), meta
 
 
-def train_supervised_seed(run, seed, labels, epochs):
-    log, log_file, stamp_path = open_log(run, seed)
+def train_supervised_seed(run, seed, labels, epochs, holdout=False):
+    log, log_file, stamp_path = open_log(run, seed, 'holdout' if holdout else 'train')
     X, y, meta = collect_states(seed, labels, log)
     pd.DataFrame(meta, columns=['location', 'drop_mask', 'drop_prob']).assign(label=y).to_csv(
         f"{stamp_path}_states_meta.csv", index=False)
+    if holdout:
+        log(f"held-out states: seed {seed + HOLDOUT_SEED}")
+        Xh, yh, _ = collect_states(seed + HOLDOUT_SEED, labels, log)
     set_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     actions = CustomEnv(locations=[1]).action_list
@@ -245,11 +252,21 @@ def train_supervised_seed(run, seed, labels, epochs):
             opt.step()
             tot += loss.item() * len(idx)
             correct += (logits.argmax(1) == yt[idx]).sum().item()
-        hist.append(dict(epoch=ep + 1, loss=tot / len(Xt), train_acc=correct / len(Xt)))
-        log(f"[SUP] epoch {ep + 1:3d}/{epochs} loss={tot / len(Xt):.4f} train_acc={correct / len(Xt):.3f}")
-    s2 = model_paths(run, '', seed)[1]
-    torch.save(net.state_dict(), s2)
-    log(f"saved {os.path.basename(s2)} (last epoch)")
+        h = dict(epoch=ep + 1, loss=tot / len(Xt), train_acc=correct / len(Xt))
+        if holdout:
+            net.eval()
+            with torch.no_grad():
+                lh = net(torch.tensor(Xh, device=device))
+                yht = torch.tensor(yh, device=device)
+                h.update(holdout_loss=loss_fn(lh, yht).item(), holdout_acc=(lh.argmax(1) == yht).float().mean().item())
+        hist.append(h)
+        log(f"[SUP] epoch {ep + 1:3d}/{epochs} " + ' '.join(f"{k}={v:.4f}" for k, v in h.items() if k != 'epoch'))
+    if holdout:
+        log("--holdout: no model saved")
+    else:
+        s2 = model_paths(run, '', seed)[1]
+        torch.save(net.state_dict(), s2)
+        log(f"saved {os.path.basename(s2)} (last epoch)")
     pd.DataFrame(hist).to_csv(f"{stamp_path}_epochs.csv", index=False, float_format='%.4f')
     log_file.close()
 
@@ -262,7 +279,8 @@ def main():
     ap.add_argument('--gamma', type=float, default=train.GAMMA, help='discount (T3: 0)')
     ap.add_argument('--all-leaves', action='store_true')
     ap.add_argument('--supervised', action='store_true', help='T4: label table + random-policy states + CE')
-    ap.add_argument('--epochs', type=int, default=50, help='--supervised: training epochs (last one is saved)')
+    ap.add_argument('--epochs', type=int, default=150, help='--supervised: training epochs (last one is saved; 150 = min held-out loss)')
+    ap.add_argument('--holdout', action='store_true', help='--supervised: log held-out loss / accuracy, save no model')
     ap.add_argument('--seeds', type=int, nargs='+', default=BASELINE_SEEDS)
     ap.add_argument('--jobs', type=int, default=1, help='DQN: seeds in parallel; --supervised: label-table workers')
     args = ap.parse_args()
@@ -275,7 +293,7 @@ def main():
         os.makedirs(run_dir(args.run, 'log'), exist_ok=True)
         labels = label_table(args.run, print, max(args.jobs, 1))
         for s in args.seeds:
-            train_supervised_seed(args.run, s, labels, args.epochs)
+            train_supervised_seed(args.run, s, labels, args.epochs, args.holdout)
         return
 
     jobs = [(args.run, s, args.net, args.gamma, args.all_leaves) for s in args.seeds]
