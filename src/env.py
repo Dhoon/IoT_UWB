@@ -27,7 +27,8 @@ POS_SCALE = 10.0
 class CustomEnv(gym.Env):
     """Episode = one location (cycled 1..12); step = choose (primary, leaf), draw a record of that primary."""
 
-    def __init__(self, data_dir=DATA_DIR, locations=LOCATIONS, use_geom=True, all_leaves=False, use_best=False):
+    def __init__(self, data_dir=DATA_DIR, locations=LOCATIONS, use_geom=True, all_leaves=False, use_best=False,
+                 real_drop=False):
         super().__init__()
         data = load_locations(data_dir, locations)
         self.locations = [loc for loc in locations if loc in data]
@@ -40,6 +41,9 @@ class CustomEnv(gym.Env):
         self.use_geom = use_geom
         self.use_best = use_best              # True: paper Rbest added (ablation); False: leaf fail -0.5 (reward.get_reward)
         self.all_leaves = all_leaves          # step() also returns the other leaves of the chosen primary (training)
+        # real_drop: when anchor drop is on, the number of dropped anchors is uniform 0-4 per episode and a dropped leaf
+        # keeps the primary's Poll / Final ([t2, 0, t8, 0], as a rear anchor that does not hear the tag)
+        self.real_drop = real_drop
 
         self.action_list = [[p, l] for p in ANCHORS for l in ANCHORS if l != p]
         self.action_space = spaces.Discrete(len(self.action_list))
@@ -60,7 +64,8 @@ class CustomEnv(gym.Env):
     def _mask_dropped(self, record):
         """Copy of the record with the episode's anchor drop applied.
         Dropped primary: no session -> no messages at all, no distance = same as a failed session record (primary fail).
-        Dropped leaf: t2, t5, t8 removed, t11 kept -> [0, 0, 0, t11] (slots [-1, -1, -1, t11]), leaf fail (no TDoA)."""
+        Dropped leaf: t2, t5, t8 removed, t11 kept -> [0, 0, 0, t11] (slots [-1, -1, -1, t11]), leaf fail (no TDoA).
+        real_drop: dropped leaf = tag frames removed, primary frames kept -> [t2, 0, t8, 0] (no t2 / t8: no message)."""
         if not self.unavailable_anchors:
             return record
         masked = dict(record)
@@ -71,6 +76,9 @@ class CustomEnv(gym.Env):
         for k, v in record.get('messages', {}).items():
             if int(k) not in self.unavailable_anchors:
                 messages[k] = v
+            elif self.real_drop:                     # dropped leaf: primary frames only
+                if len(v) >= 4 and v[0] != 0 and v[2] != 0:
+                    messages[k] = [v[0], 0, v[2], 0]
             elif len(v) >= 4 and v[3] != 0:          # dropped leaf: keep t11 only
                 messages[k] = [0, 0, 0, v[3]]
         masked['messages'] = messages
@@ -111,7 +119,10 @@ class CustomEnv(gym.Env):
             self.location = self.locations[self.episode_count % len(self.locations)]
             self.episode_count += 1
 
-        self.unavailable_anchors = {a for a in ANCHORS if random.random() < self.anchor_drop_prob}
+        if self.real_drop and self.anchor_drop_prob > 0:
+            self.unavailable_anchors = set(random.sample(list(ANCHORS), random.randint(0, 4)))
+        else:
+            self.unavailable_anchors = {a for a in ANCHORS if random.random() < self.anchor_drop_prob}
         available = [a for a in ANCHORS if a not in self.unavailable_anchors]
         if not available:
             self.unavailable_anchors = set()

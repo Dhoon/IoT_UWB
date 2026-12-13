@@ -203,7 +203,7 @@ def model_paths(run, tag, seed):
     return tuple(os.path.join(run_dir(run, 'models'), f"policy_net{x}{tag}_seed{seed}.pth") for x in ('', '_ft'))
 
 
-def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False):
+def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_drop=False, ft_episodes=FINETUNE_EPISODES):
     """One independent run: seeds python / numpy / torch / action sampling, fresh env, network, replay memory."""
     set_seed(seed)
     stamp = f"train{tag}_seed{seed}_{datetime.now():%Y%m%d_%H%M%S}"
@@ -215,12 +215,12 @@ def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False):
         log_file.write(msg + '\n')
         log_file.flush()
 
-    env = CustomEnv(use_geom=use_geom, all_leaves=all_leaves, use_best=use_best)
+    env = CustomEnv(use_geom=use_geom, all_leaves=all_leaves, use_best=use_best, real_drop=real_drop)
     env.action_space.seed(seed)
     tr = Trainer(env, log)
     tr.seed = seed
     s1, s2 = model_paths(run, tag, seed)
-    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} memory={tr.memory_size}")
+    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} real_drop={real_drop} memory={tr.memory_size}")
 
     if os.path.exists(s1):
         tr.load(s1)
@@ -234,9 +234,10 @@ def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False):
 
     tr.start_finetune()
     log('=' * 60)
-    log(f"Stage 2 | seed={seed} episodes={FINETUNE_EPISODES} drop={FINETUNE_DROP_PROB} lr={FINETUNE_LR}")
+    drop = 'uniform 0-4 anchors, leaf [t2, 0, t8, 0]' if real_drop else FINETUNE_DROP_PROB
+    log(f"Stage 2 | seed={seed} episodes={ft_episodes} drop={drop} lr={FINETUNE_LR}")
     log('=' * 60)
-    tr.run(FINETUNE_EPISODES, 'S2', s2, offset=EPISODES)
+    tr.run(ft_episodes, 'S2', s2, offset=EPISODES)
     log(f"Stage 2 complete. Best model in {os.path.basename(s2)}")
 
     pd.DataFrame(tr.history).to_csv(os.path.join(log_dir, f"{stamp}_episodes.csv"), index=False, float_format='%.4f')
@@ -258,11 +259,14 @@ def main():
     ap.add_argument('--all-leaves', action='store_true',
                     help='also train on the other 4 leaves of the chosen primary (same record), memory 15000')
     ap.add_argument('--best', action='store_true', help='ablation (paper version): Rbest added to the reward')
+    ap.add_argument('--real-drop', action='store_true',
+                    help='Stage 2 drop: 0-4 anchors (uniform) per episode, dropped leaf = [t2, 0, t8, 0] (primary frames only)')
+    ap.add_argument('--ft-episodes', type=int, default=FINETUNE_EPISODES, help=f'Stage 2 episodes (default {FINETUNE_EPISODES})')
     ap.add_argument('--jobs', type=int, default=1,
                     help='seeds trained at the same time in separate processes (server: 2 = number of vCPUs)')
     args = ap.parse_args()
     tag = '_wo_rgeom' if args.no_geom else ''
-    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best) for s in args.seeds]
+    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best, args.real_drop, args.ft_episodes) for s in args.seeds]
     if args.jobs > 1:
         # one CPU thread per process (least_squares + torch), otherwise the processes compete for the same cores
         for v in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):

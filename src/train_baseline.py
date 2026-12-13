@@ -1,4 +1,4 @@
-"""Training of the comparison baselines (docs/IOT-D-26-03776_Training_Plan_v3.md). GA-VPL itself: train.py.
+"""Training of the comparison baselines (docs/IOT-D-26-03776_Training_Plan_v3.md). GA-MUL itself: train.py.
 
 DQN baselines (T1 - T3): same env, reward, replay, epsilon-greedy, double DQN, Stage 1 -> Stage 2 (anchor drop) as
 train.py; only the network (--net) and the discount (--gamma) change.
