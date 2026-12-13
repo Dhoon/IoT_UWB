@@ -31,7 +31,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from env import N_ONEHOT, N_SCALAR, N_SLOT, CustomEnv
+from env import N_ONEHOT, N_SCALAR, CustomEnv
 from model import DQN_Transformer, ReplayMemory, Transition
 from settings import (ANCHOR_POSITIONS, ANCHORS, BATCH_SIZE, EPISODES, EPS_DECAY, EPS_END, EPS_START, FINETUNE_DROP_PROB,
                       FINETUNE_EPISODES, FINETUNE_EPS_START, FINETUNE_LR, GAMMA, LR, MAX_STEP, MEMORY_SIZE,
@@ -45,7 +45,7 @@ class Trainer:
         self.env, self.log = env, log
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         def net():
-            return DQN_Transformer(N_SCALAR, N_ONEHOT, N_SLOT, [ANCHOR_POSITIONS[a] for a in ANCHORS],
+            return DQN_Transformer(N_SCALAR, N_ONEHOT, env.n_slot, [ANCHOR_POSITIONS[a] for a in ANCHORS],
                                    env.action_list).to(self.device)
         self.policy_net, self.target_net = net(), net()
         self.target_net.load_state_dict(self.policy_net.state_dict())
@@ -203,7 +203,8 @@ def model_paths(run, tag, seed):
     return tuple(os.path.join(run_dir(run, 'models'), f"policy_net{x}{tag}_seed{seed}.pth") for x in ('', '_ft'))
 
 
-def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_drop=False, ft_episodes=FINETUNE_EPISODES):
+def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_drop=False, ft_episodes=FINETUNE_EPISODES,
+               fail_memory=False):
     """One independent run: seeds python / numpy / torch / action sampling, fresh env, network, replay memory."""
     set_seed(seed)
     stamp = f"train{tag}_seed{seed}_{datetime.now():%Y%m%d_%H%M%S}"
@@ -215,12 +216,13 @@ def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_
         log_file.write(msg + '\n')
         log_file.flush()
 
-    env = CustomEnv(use_geom=use_geom, all_leaves=all_leaves, use_best=use_best, real_drop=real_drop)
+    env = CustomEnv(use_geom=use_geom, all_leaves=all_leaves, use_best=use_best, real_drop=real_drop,
+                    fail_memory=fail_memory)
     env.action_space.seed(seed)
     tr = Trainer(env, log)
     tr.seed = seed
     s1, s2 = model_paths(run, tag, seed)
-    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} real_drop={real_drop} memory={tr.memory_size}")
+    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} real_drop={real_drop} fail_memory={fail_memory} memory={tr.memory_size}")
 
     if os.path.exists(s1):
         tr.load(s1)
@@ -261,12 +263,14 @@ def main():
     ap.add_argument('--best', action='store_true', help='ablation (paper version): Rbest added to the reward')
     ap.add_argument('--real-drop', action='store_true',
                     help='Stage 2 drop: 0-4 anchors (uniform) per episode, dropped leaf = [t2, 0, t8, 0] (primary frames only)')
+    ap.add_argument('--fail-memory', action='store_true',
+                    help='state: 5th slot per anchor = recent primary failure (1 -> 0 over settings.FAIL_MEMORY steps)')
     ap.add_argument('--ft-episodes', type=int, default=FINETUNE_EPISODES, help=f'Stage 2 episodes (default {FINETUNE_EPISODES})')
     ap.add_argument('--jobs', type=int, default=1,
                     help='seeds trained at the same time in separate processes (server: 2 = number of vCPUs)')
     args = ap.parse_args()
     tag = '_wo_rgeom' if args.no_geom else ''
-    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best, args.real_drop, args.ft_episodes) for s in args.seeds]
+    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best, args.real_drop, args.ft_episodes, args.fail_memory) for s in args.seeds]
     if args.jobs > 1:
         # one CPU thread per process (least_squares + torch), otherwise the processes compete for the same cores
         for v in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):

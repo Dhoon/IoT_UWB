@@ -7,7 +7,7 @@ from gymnasium import spaces
 
 from data_loader import load_locations
 from reward import get_reward, leaf_estimates
-from settings import ANCHOR_DROP_PROB, ANCHORS, DATA_DIR, LOCATIONS, UINT32
+from settings import ANCHOR_DROP_PROB, ANCHORS, DATA_DIR, FAIL_MEMORY, LOCATIONS, UINT32
 from utils import calc_azimuth, estimate_position_for_action
 
 # state = scalars (9) + 6 anchors x 4 slots (24) = 33
@@ -16,6 +16,8 @@ from utils import calc_azimuth, estimate_position_for_action
 #   primary slots: [1, Ra, Ra + Da, Ra + Da + Rb] / TS_SCALE (+ 1 except the first)
 #   leaf slots: t2, t5, t8, t11 relative to the first non-zero, / TS_SCALE + 1   (t5 - t2 ~ Ra, t8 - t5 ~ Da)
 #   empty slot -> -1
+#   fail_memory=True: 5th slot per anchor (state 9 + 6 x 5 = 39) = recent primary failure of that anchor,
+#     max(0, 1 - (t - t_fail) / FAIL_MEMORY) (t: step of the episode, t_fail: last step it failed as primary; never: 0)
 N_ONEHOT = 6
 N_SCALAR = 3 + N_ONEHOT
 N_SLOT = 4
@@ -28,7 +30,7 @@ class CustomEnv(gym.Env):
     """Episode = one location (cycled 1..12); step = choose (primary, leaf), draw a record of that primary."""
 
     def __init__(self, data_dir=DATA_DIR, locations=LOCATIONS, use_geom=True, all_leaves=False, use_best=False,
-                 real_drop=False):
+                 real_drop=False, fail_memory=False):
         super().__init__()
         data = load_locations(data_dir, locations)
         self.locations = [loc for loc in locations if loc in data]
@@ -44,10 +46,13 @@ class CustomEnv(gym.Env):
         # real_drop: when anchor drop is on, the number of dropped anchors is uniform 0-4 per episode and a dropped leaf
         # keeps the primary's Poll / Final ([t2, 0, t8, 0], as a rear anchor that does not hear the tag)
         self.real_drop = real_drop
+        self.fail_memory = fail_memory
+        self.n_slot = N_SLOT + (1 if fail_memory else 0)
+        self.t, self.fail_last = 0, {}        # step index of the episode, {anchor: last step it failed as primary}
 
         self.action_list = [[p, l] for p in ANCHORS for l in ANCHORS if l != p]
         self.action_space = spaces.Discrete(len(self.action_list))
-        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(STATE_DIM,), dtype=np.float32)
+        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(N_SCALAR + self.n_slot * len(ANCHORS),), dtype=np.float32)
 
         self.anchor_drop_prob = ANCHOR_DROP_PROB
         self.episode_count = 0
@@ -104,7 +109,18 @@ class CustomEnv(gym.Env):
                 continue
             base = next(v for v in ts if v != 0)
             slots += [EMPTY if v == 0 else ((v - base) % UINT32) / TS_SCALE + 1.0 for v in ts]
+        if self.fail_memory:                          # 5th slot per anchor: recent primary failure
+            slots = [v for i, a in enumerate(ANCHORS) for v in slots[i * N_SLOT:(i + 1) * N_SLOT] + [self._fail_slot(a)]]
         return np.array(self._scalars(azimuth, record.get('distance_m'), primary) + slots, dtype=np.float32)
+
+    def _fail_slot(self, anchor):
+        t = self.fail_last.get(anchor)
+        return 0.0 if t is None else max(0.0, 1.0 - (self.t - t) / FAIL_MEMORY)
+
+    def note_primary(self, record, primary):
+        """Remember a primary failure (no DS-TWR distance) at the current step."""
+        if record.get('distance_m') is None:
+            self.fail_last[primary] = self.t
 
     @staticmethod
     def _scalars(azimuth, dist, primary):
@@ -130,6 +146,8 @@ class CustomEnv(gym.Env):
 
         self.prev_primary = random.choice(available)
         self.current_record = self._get_record(self.prev_primary)
+        self.t, self.fail_last = 0, {}
+        self.note_primary(self.current_record, self.prev_primary)
         leaf = random.choice([a for a in ANCHORS if a != self.prev_primary])
         est, _ = estimate_position_for_action(self.current_record, self.prev_primary, leaf)
         self.prev_azimuth = calc_azimuth(est[0], est[1]) if est is not None else None
@@ -142,7 +160,9 @@ class CustomEnv(gym.Env):
         (prev_est, prev_azimuth) follows the chosen action."""
         primary, leaf = self.action_list[action_idx]
 
+        self.t += 1
         self.current_record = self._get_record(primary)
+        self.note_primary(self.current_record, primary)
         start = self.prev_est                         # only a fallback of the solver start (utils.intersection_start)
         estimates = leaf_estimates(self.current_record, primary, start)
         reward, info = get_reward(self.current_record, (primary, leaf), estimates, self.use_geom, self.use_best)

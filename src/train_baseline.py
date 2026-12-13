@@ -54,9 +54,9 @@ SUP_EPISODES_DROP = FINETUNE_EPISODES      # 300, as Stage 2
 HOLDOUT_SEED = 1000                        # --holdout: held-out states of training seed s use seed s + HOLDOUT_SEED
 
 
-def build_net(kind, action_list, device):
+def build_net(kind, action_list, device, n_slot=N_SLOT):
     if kind == 'transformer':
-        net = DQN_Transformer(N_SCALAR, N_ONEHOT, N_SLOT, [ANCHOR_POSITIONS[a] for a in ANCHORS], action_list)
+        net = DQN_Transformer(N_SCALAR, N_ONEHOT, n_slot, [ANCHOR_POSITIONS[a] for a in ANCHORS], action_list)
     elif kind == 'cnn':
         net = CNNQNetwork(STATE_DIM, len(action_list))
     elif kind == 'mlp':

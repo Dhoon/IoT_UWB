@@ -59,5 +59,9 @@ FINETUNE_LR = 5e-5
 
 # Reward
 BETA = 5.0              # azimuth error scale (deg)
+ANGLE_KNEES = ((10.0, -0.25), (30.0, -1.0))   # Rangle beyond BETA: linear 0 -> -0.25 at 10 deg -> -1 at 30 deg, -1 beyond
+FAIL_MEMORY = 20       # --fail-memory: a primary failure is remembered over this many steps (state slot 1 -> 0)
 GEOM_EPS = 0.3          # R_geom blind zone: |q| > 1 - GEOM_EPS / baseline (m) is penalized
-LEAF_FAIL = -0.5        # leaf fail while some other leaf of the primary works (default, Rbest off; --best: Rbest-based)
+LEAF_FAIL = -2.0        # leaf fail while some other leaf of the primary works (default, Rbest off; --best: Rbest-based);
+                        # = the worst success (R_geom -1 + Rangle -1), so localizing with any working pair is never worse
+PRIMARY_FAIL = -2.5     # primary fail, and leaf fail when no leaf of the primary works (the primary was a bad choice)
