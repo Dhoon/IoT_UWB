@@ -55,12 +55,13 @@ HOLDOUT_SEED = 1000                        # --holdout: held-out states of train
 
 
 def build_net(kind, action_list, device, n_slot=N_SLOT):
+    state_dim = N_SCALAR + n_slot * len(ANCHORS)          # STATE_DIM (33), 39 with --fail-memory
     if kind == 'transformer':
         net = DQN_Transformer(N_SCALAR, N_ONEHOT, n_slot, [ANCHOR_POSITIONS[a] for a in ANCHORS], action_list)
     elif kind == 'cnn':
-        net = CNNQNetwork(STATE_DIM, len(action_list))
+        net = CNNQNetwork(state_dim, len(action_list))
     elif kind == 'mlp':
-        net = MLPNetwork(STATE_DIM, len(action_list))
+        net = MLPNetwork(state_dim, len(action_list))
     else:
         raise ValueError(kind)
     return net.to(device)
@@ -73,8 +74,8 @@ class BaselineTrainer(Trainer):
     def __init__(self, env, log, net, gamma):
         super().__init__(env, log)
         self.net_kind, self.gamma = net, gamma
-        self.policy_net = build_net(net, env.action_list, self.device)
-        self.target_net = build_net(net, env.action_list, self.device)
+        self.policy_net = build_net(net, env.action_list, self.device, env.n_slot)
+        self.target_net = build_net(net, env.action_list, self.device, env.n_slot)
         self.target_net.load_state_dict(self.policy_net.state_dict())
         self.policy_params, self.target_params = list(self.policy_net.parameters()), list(self.target_net.parameters())
         self.optimizer = optim.AdamW(self.policy_net.parameters(), lr=LR, amsgrad=True)
@@ -114,18 +115,20 @@ def open_log(run, seed, prefix='train'):
     return log, f, os.path.join(log_dir, stamp)
 
 
-def train_dqn_seed(run, seed, net, gamma, all_leaves):
+def train_dqn_seed(run, seed, net, gamma, all_leaves, real_drop=False, fail_memory=False, fail_all=False):
     """As train.train_seed (default reward, R_geom on), with BaselineTrainer."""
     set_seed(seed)
     log, log_file, stamp_path = open_log(run, seed)
-    env = CustomEnv(all_leaves=all_leaves)
+    env = CustomEnv(all_leaves=all_leaves, real_drop=real_drop, fail_memory=fail_memory,
+                    fail_mode='all' if fail_all else 'primary')
     env.action_space.seed(seed)
     tr = BaselineTrainer(env, log, net, gamma)
     tr.seed = seed
     s1, s2 = model_paths(run, '', seed)
     n_params = sum(p.numel() for p in tr.policy_net.parameters())
     log(f"run={run} seed={seed} device={tr.device} net={net} params={n_params} gamma={gamma} "
-        f"all_leaves={all_leaves} use_best={env.use_best} memory={tr.memory_size}")
+        f"all_leaves={all_leaves} use_best={env.use_best} real_drop={real_drop} fail_memory={env.fail_memory} fail_all={fail_all} "
+        f"memory={tr.memory_size}")
     if os.path.exists(s1):
         tr.load(s1)
         log(f"Stage 1 skipped. Loaded {os.path.basename(s1)}")
@@ -133,7 +136,8 @@ def train_dqn_seed(run, seed, net, gamma, all_leaves):
         log(f"Stage 1 | seed={seed} episodes={EPISODES} drop={env.anchor_drop_prob} lr={LR}")
         tr.run(EPISODES, 'S1', s1)
     tr.start_finetune()
-    log(f"Stage 2 | seed={seed} episodes={FINETUNE_EPISODES} drop={FINETUNE_DROP_PROB} lr={FINETUNE_LR}")
+    drop = 'uniform 0-4 anchors, leaf [t2, 0, t8, 0]' if real_drop else FINETUNE_DROP_PROB
+    log(f"Stage 2 | seed={seed} episodes={FINETUNE_EPISODES} drop={drop} lr={FINETUNE_LR}")
     tr.run(FINETUNE_EPISODES, 'S2', s2, offset=EPISODES)
     pd.DataFrame(tr.history).to_csv(f"{stamp_path}_episodes.csv", index=False, float_format='%.4f')
     log_file.close()
@@ -149,9 +153,10 @@ def train_dqn_worker(*args):
 ALL_MASKS = [frozenset(m) for k in range(len(ANCHORS)) for m in itertools.combinations(ANCHORS, k)]   # 63, no all-dropped
 
 
-def label_rows_for_location(loc):
-    """Mean reward of the 30 actions for every drop mask at one location: [(loc, mask, means (30,), n_records (30,))]."""
-    env = CustomEnv(locations=[loc])
+def label_rows_for_location(loc, real_drop=False):
+    """Mean reward of the 30 actions for every drop mask at one location: [(loc, mask, means (30,), n_records (30,))].
+    real_drop: a dropped leaf is [t2, 0, t8, 0] (env._mask_dropped) instead of removed."""
+    env = CustomEnv(locations=[loc], real_drop=real_drop)
     out = []
     for mask in ALL_MASKS:
         env.unavailable_anchors = set(mask)
@@ -173,7 +178,7 @@ def mask_key(mask):
     return ''.join('1' if a in mask else '0' for a in ANCHORS)     # anchor 1..6 dropped?
 
 
-def label_table(run, log, workers):
+def label_table(run, log, workers, real_drop=False):
     """{(location, mask_key): a*} and the full table, computed once and cached in runs/<run>/labels.npz."""
     path = os.path.join(run_dir(run, 'log'), '..', 'labels.npz')
     path = os.path.normpath(path)
@@ -184,7 +189,7 @@ def label_table(run, log, workers):
     locs = CustomEnv().locations
     log(f"label table: {len(locs)} locations x {len(ALL_MASKS)} masks x 30 actions, workers={workers}")
     with ProcessPoolExecutor(workers, mp_context=mp.get_context('spawn')) as ex:
-        rows = [r for part in ex.map(label_rows_for_location, locs) for r in part]
+        rows = [r for part in ex.map(label_rows_for_location, locs, [real_drop] * len(locs)) for r in part]
     loc_a = np.array([r[0] for r in rows])
     mask_a = np.array([mask_key(r[1]) for r in rows])
     means = np.stack([r[2] for r in rows])
@@ -199,10 +204,11 @@ def label_table(run, log, workers):
     return {(int(l), str(m)): int(a) for l, m, a in zip(loc_a, mask_a, labels)}
 
 
-def collect_states(seed, labels, log):
-    """States of the env under uniformly random actions; label = a*(location, drop mask) of the step."""
+def collect_states(seed, labels, log, real_drop=False, fail_memory=False, fail_all=False):
+    """States of the env under uniformly random actions; label = a*(location, drop mask) of the step.
+    real_drop: drop episodes draw 0-4 dropped anchors uniformly, leaves [t2, 0, t8, 0]; fail_memory: 39-dim states."""
     set_seed(seed)
-    env = CustomEnv()
+    env = CustomEnv(real_drop=real_drop, fail_memory=fail_memory, fail_mode='all' if fail_all else 'primary')
     env.action_space.seed(seed)
     X, y, meta = [], [], []
     for n_ep, drop in ((SUP_EPISODES_NODROP, 0.0), (SUP_EPISODES_DROP, FINETUNE_DROP_PROB)):
@@ -221,18 +227,21 @@ def collect_states(seed, labels, log):
     return np.array(X, dtype=np.float32), np.array(y, dtype=np.int64), meta
 
 
-def train_supervised_seed(run, seed, labels, epochs, holdout=False):
+def train_supervised_seed(run, seed, labels, epochs, holdout=False, real_drop=False, fail_memory=False,
+                          fail_all=False):
+    fail_memory = fail_memory or fail_all
     log, log_file, stamp_path = open_log(run, seed, 'holdout' if holdout else 'train')
-    X, y, meta = collect_states(seed, labels, log)
+    log(f"real_drop={real_drop} fail_memory={fail_memory} fail_all={fail_all}")
+    X, y, meta = collect_states(seed, labels, log, real_drop, fail_memory, fail_all)
     pd.DataFrame(meta, columns=['location', 'drop_mask', 'drop_prob']).assign(label=y).to_csv(
         f"{stamp_path}_states_meta.csv", index=False)
     if holdout:
         log(f"held-out states: seed {seed + HOLDOUT_SEED}")
-        Xh, yh, _ = collect_states(seed + HOLDOUT_SEED, labels, log)
+        Xh, yh, _ = collect_states(seed + HOLDOUT_SEED, labels, log, real_drop, fail_memory, fail_all)
     set_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     actions = CustomEnv(locations=[1]).action_list
-    net = build_net('mlp', actions, device)
+    net = build_net('mlp', actions, device, N_SLOT + 1 if fail_memory else N_SLOT)
     opt = optim.AdamW(net.parameters(), lr=LR, amsgrad=True)
     loss_fn = nn.CrossEntropyLoss()                      # takes raw logits
     Xt, yt = torch.tensor(X, device=device), torch.tensor(y, device=device)
@@ -282,6 +291,10 @@ def main():
     ap.add_argument('--epochs', type=int, default=150, help='--supervised: training epochs (last one is saved; 150 = min held-out loss)')
     ap.add_argument('--holdout', action='store_true', help='--supervised: log held-out loss / accuracy, save no model')
     ap.add_argument('--seeds', type=int, nargs='+', default=BASELINE_SEEDS)
+    ap.add_argument('--real-drop', action='store_true', help='Stage 2 / drop states: 0-4 anchors, leaf [t2, 0, t8, 0]')
+    ap.add_argument('--fail-memory', action='store_true', help='5th slot per anchor: recent primary failure')
+    ap.add_argument('--fail-memory-all', action='store_true',
+                    help='5th slot per anchor: recent primary or leaf failure (-1 -> 0 over FAIL_MEMORY, 0 on success)')
     ap.add_argument('--jobs', type=int, default=1, help='DQN: seeds in parallel; --supervised: label-table workers')
     args = ap.parse_args()
 
@@ -291,12 +304,14 @@ def main():
 
     if args.supervised:
         os.makedirs(run_dir(args.run, 'log'), exist_ok=True)
-        labels = label_table(args.run, print, max(args.jobs, 1))
+        labels = label_table(args.run, print, max(args.jobs, 1), args.real_drop)
         for s in args.seeds:
-            train_supervised_seed(args.run, s, labels, args.epochs, args.holdout)
+            train_supervised_seed(args.run, s, labels, args.epochs, args.holdout, args.real_drop, args.fail_memory,
+                                  args.fail_memory_all)
         return
 
-    jobs = [(args.run, s, args.net, args.gamma, args.all_leaves) for s in args.seeds]
+    jobs = [(args.run, s, args.net, args.gamma, args.all_leaves, args.real_drop, args.fail_memory,
+             args.fail_memory_all) for s in args.seeds]
     if args.jobs > 1:
         with ProcessPoolExecutor(args.jobs, mp_context=mp.get_context('spawn')) as ex:
             for f in [ex.submit(train_dqn_worker, *j) for j in jobs]:

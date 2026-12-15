@@ -204,7 +204,7 @@ def model_paths(run, tag, seed):
 
 
 def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_drop=False, ft_episodes=FINETUNE_EPISODES,
-               fail_memory=False):
+               fail_memory=False, fail_all=False):
     """One independent run: seeds python / numpy / torch / action sampling, fresh env, network, replay memory."""
     set_seed(seed)
     stamp = f"train{tag}_seed{seed}_{datetime.now():%Y%m%d_%H%M%S}"
@@ -217,12 +217,12 @@ def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_
         log_file.flush()
 
     env = CustomEnv(use_geom=use_geom, all_leaves=all_leaves, use_best=use_best, real_drop=real_drop,
-                    fail_memory=fail_memory)
+                    fail_memory=fail_memory, fail_mode='all' if fail_all else 'primary')
     env.action_space.seed(seed)
     tr = Trainer(env, log)
     tr.seed = seed
     s1, s2 = model_paths(run, tag, seed)
-    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} real_drop={real_drop} fail_memory={fail_memory} memory={tr.memory_size}")
+    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} real_drop={real_drop} fail_memory={env.fail_memory} fail_all={fail_all} memory={tr.memory_size}")
 
     if os.path.exists(s1):
         tr.load(s1)
@@ -265,12 +265,15 @@ def main():
                     help='Stage 2 drop: 0-4 anchors (uniform) per episode, dropped leaf = [t2, 0, t8, 0] (primary frames only)')
     ap.add_argument('--fail-memory', action='store_true',
                     help='state: 5th slot per anchor = recent primary failure (1 -> 0 over settings.FAIL_MEMORY steps)')
+    ap.add_argument('--fail-memory-all', action='store_true',
+                    help='state: 5th slot per anchor = recent failure as primary or leaf (-1 -> 0 over FAIL_MEMORY steps, '
+                         'cleared on success; a failed primary marks only the primary). Implies --fail-memory')
     ap.add_argument('--ft-episodes', type=int, default=FINETUNE_EPISODES, help=f'Stage 2 episodes (default {FINETUNE_EPISODES})')
     ap.add_argument('--jobs', type=int, default=1,
                     help='seeds trained at the same time in separate processes (server: 2 = number of vCPUs)')
     args = ap.parse_args()
     tag = '_wo_rgeom' if args.no_geom else ''
-    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best, args.real_drop, args.ft_episodes, args.fail_memory) for s in args.seeds]
+    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best, args.real_drop, args.ft_episodes, args.fail_memory, args.fail_memory_all) for s in args.seeds]
     if args.jobs > 1:
         # one CPU thread per process (least_squares + torch), otherwise the processes compete for the same cores
         for v in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):

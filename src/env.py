@@ -8,7 +8,7 @@ from gymnasium import spaces
 from data_loader import load_locations
 from reward import get_reward, leaf_estimates
 from settings import ANCHOR_DROP_PROB, ANCHORS, DATA_DIR, FAIL_MEMORY, LOCATIONS, UINT32
-from utils import calc_azimuth, estimate_position_for_action
+from utils import calc_azimuth, estimate_position_for_action, tdoa
 
 # state = scalars (9) + 6 anchors x 4 slots (24) = 33
 #   scalars: [sin az, cos az, distance_m / POS_SCALE (none -> -1), one-hot primary (6, last)]
@@ -18,6 +18,11 @@ from utils import calc_azimuth, estimate_position_for_action
 #   empty slot -> -1
 #   fail_memory=True: 5th slot per anchor (state 9 + 6 x 5 = 39) = recent primary failure of that anchor,
 #     max(0, 1 - (t - t_fail) / FAIL_MEMORY) (t: step of the episode, t_fail: last step it failed as primary; never: 0)
+#   fail_mode='all' (--fail-memory-all): the 5th slot = recent failure of the anchor as primary OR as leaf,
+#     -max(0, 1 - (t - t_fail) / FAIL_MEMORY) (-1 at the failure, back to 0 over FAIL_MEMORY steps; never: 0).
+#     Primary failed: only the primary is marked (its leaves could not work). Primary worked: the primary is cleared
+#     (0) and every other anchor is marked if it gave no TDoA in the record (missing, or [t2, 0, t8, 0]), cleared if
+#     it gave one.
 N_ONEHOT = 6
 N_SCALAR = 3 + N_ONEHOT
 N_SLOT = 4
@@ -30,7 +35,7 @@ class CustomEnv(gym.Env):
     """Episode = one location (cycled 1..12); step = choose (primary, leaf), draw a record of that primary."""
 
     def __init__(self, data_dir=DATA_DIR, locations=LOCATIONS, use_geom=True, all_leaves=False, use_best=False,
-                 real_drop=False, fail_memory=False):
+                 real_drop=False, fail_memory=False, fail_mode='primary'):
         super().__init__()
         data = load_locations(data_dir, locations)
         self.locations = [loc for loc in locations if loc in data]
@@ -46,8 +51,9 @@ class CustomEnv(gym.Env):
         # real_drop: when anchor drop is on, the number of dropped anchors is uniform 0-4 per episode and a dropped leaf
         # keeps the primary's Poll / Final ([t2, 0, t8, 0], as a rear anchor that does not hear the tag)
         self.real_drop = real_drop
-        self.fail_memory = fail_memory
-        self.n_slot = N_SLOT + (1 if fail_memory else 0)
+        self.fail_memory = fail_memory or fail_mode == 'all'
+        self.fail_mode = fail_mode
+        self.n_slot = N_SLOT + (1 if self.fail_memory else 0)
         self.t, self.fail_last = 0, {}        # step index of the episode, {anchor: last step it failed as primary}
 
         self.action_list = [[p, l] for p in ANCHORS for l in ANCHORS if l != p]
@@ -115,12 +121,25 @@ class CustomEnv(gym.Env):
 
     def _fail_slot(self, anchor):
         t = self.fail_last.get(anchor)
-        return 0.0 if t is None else max(0.0, 1.0 - (self.t - t) / FAIL_MEMORY)
+        v = 0.0 if t is None else max(0.0, 1.0 - (self.t - t) / FAIL_MEMORY)
+        return -v if self.fail_mode == 'all' else v
 
     def note_primary(self, record, primary):
-        """Remember a primary failure (no DS-TWR distance) at the current step."""
+        """Remember the failures of this step's session (see fail_mode at the top)."""
         if record.get('distance_m') is None:
             self.fail_last[primary] = self.t
+            return
+        if self.fail_mode != 'all':
+            return
+        self.fail_last.pop(primary, None)
+        messages = record.get('messages', {})
+        for k in ANCHORS:
+            if k == primary:
+                continue
+            if tdoa(messages, primary, k) is None:
+                self.fail_last[k] = self.t
+            else:
+                self.fail_last.pop(k, None)
 
     @staticmethod
     def _scalars(azimuth, dist, primary):

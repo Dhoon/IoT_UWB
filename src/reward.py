@@ -1,7 +1,7 @@
 """Reward of an action (primary, leaf) on one record.
 
 total = R_geom + Rangle                    (use_geom=False: R_geom only logged, not added)
-  R_geom : blind-zone penalty of the pair. q = (primary_dist - b - tdoa) / b (b = |leaf - primary|, q ~ cos of the
+  R_geom : blind-zone penalty of the pair (times GEOM_SCALE = 1). q = (primary_dist - b - tdoa) / b (b = |leaf - primary|, q ~ cos of the
            angle between the pair line and the tag), th = 1 - GEOM_EPS / b:
            0 if |q| <= th (circles intersect with margin > GEOM_EPS), -(|q| - th) / (1 - th) if th < |q| <= 1,
            -1 if |q| > 1 (no intersection). 0 if the leaf has no TDoA.
@@ -22,7 +22,7 @@ difference (docs/training_changes_vs_paper.md).
 """
 import numpy as np
 
-from settings import ANCHOR_POSITIONS, ANCHORS, ANGLE_KNEES, BETA, GEOM_EPS, LEAF_FAIL, PRIMARY_FAIL
+from settings import ANCHOR_POSITIONS, ANCHORS, ANGLE_KNEES, BETA, GEOM_EPS, GEOM_SCALE, LEAF_FAIL, PRIMARY_FAIL
 from utils import azimuth_error, estimate_position_for_action, extract_ranging
 
 
@@ -48,7 +48,7 @@ def calc_geom(record, primary, leaf):
     th = 1.0 - GEOM_EPS / b
     if q <= th:
         return 0.0
-    return -min(1.0, (q - th) / (1.0 - th))
+    return -GEOM_SCALE * min(1.0, (q - th) / (1.0 - th))
 
 
 def leaf_estimates(record, primary, start=None):
