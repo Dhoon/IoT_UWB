@@ -7,7 +7,7 @@ from gymnasium import spaces
 
 from data_loader import load_locations
 from reward import get_reward, leaf_estimates
-from settings import ANCHOR_DROP_PROB, ANCHORS, DATA_DIR, FAIL_MEMORY, LOCATIONS, UINT32
+from settings import ANCHOR_DROP_PROB, ANCHOR_POSITIONS, ANCHORS, C, DATA_DIR, DWT_TIME_UNIT, FAIL_MEMORY, LOCATIONS, PRIMARY_FAIL, UINT32
 from utils import calc_azimuth, estimate_position_for_action, tdoa
 
 # state = scalars (9) + 6 anchors x 4 slots (24) = 33
@@ -29,13 +29,43 @@ N_SLOT = 4
 STATE_DIM = N_SCALAR + N_SLOT * len(ANCHORS)
 EMPTY = -1.0
 TS_SCALE = 1e7
+# resid_state=True (--resid-state): 7 slots per anchor instead of 4 (state 9 + 6 x 7 = 51, 57 with fail memory)
+#   leaf: residuals of the overheard intervals vs the reply delays reported by the primary [Ra, Da, Rb, Db, D2b],
+#     r1 = (t5 - t2) - Db, r2 = (t8 - t5) - Da, r3 = (t11 - t8) - D2b   (ticks -> m, / RESID_SCALE; missing -> 0)
+#     ideal: r1 = r3 = (d_PT + d_TL - d_PL) / c, r2 = (d_PT + d_PL - d_TL) / c  ->  (r1 - r2) / 2 = TDoA
+#   + 4 reception flags (t2, t5, t8, t11 received: 1, else 0)
+#   primary: residuals 0, flags 1 if its DS-TWR report is present, else all 0
+N_SLOT_RESID = 7
+# tdoa_state=True (--tdoa-state): 4 slots per anchor (state 33, 39 with fail memory)
+#   leaf: [TDoA (m) / RESID_SCALE (utils.tdoa = d_Tj - d_Pj; none -> -1), t2 received, t5 received, t8 received]
+#     d_Tj >= 0 -> TDoA >= -d_Pj >= -2.23 m (largest anchor spacing): -1 (= -10 m) never occurs
+#   primary: same definition with j = P: d_TP - 0 = DS-TWR distance / RESID_SCALE, [1, 1, 1]; failed: [-1, 0, 0, 0]
+N_SLOT_TDOA = 4
+# rel_tdoa=True (--rel-tdoa, with --tdoa-state): first slot of a leaf = (D_t - TDoA_j) / d_Pj = (d_TP + d_Pj - d_Tj) / d_Pj,
+#   in [0, 2] by the triangle inequality whatever the tag distance (none -> -1); primary: 0 (d_PP = 0)
+# dist_clip=True (--dist-clip): distance scalar = min(distance_m, DIST_CLIP_M) / POS_SCALE in [0, 1] (none -> -1);
+#   with --tdoa-state also the TDoA / distance slots: min(value, DIST_CLIP_M) / RESID_SCALE (none -> -1)
+DIST_CLIP_M = 10.0
+# rd_state=True (--rd-state, with --tdoa-state): first slot of a leaf = range difference d_Tj - d_TP = TDoA_j + d_Pj - D_t
+#   divided by RD_SCALE (2.5 m ~ largest anchor spacing 2.23 m; ideally |d_Tj - d_TP| <= d_Pj whatever the tag distance);
+#   no TDoA -> 0 (the t5-received slot is then 0). primary: log10(DS-TWR distance in m) (no clip; training 0.10 - 0.96),
+#   [1, 1, 1]; failed: [-1, 0, 0, 0]
+RD_SCALE = 2.5
+# log_dist=True (--log-dist-scalar, with --rd-state, without --no-dist): the distance scalar (before the one-hot) is
+#   log10(DS-TWR distance in m) (failed -> -1), and the primary slot's first value is 0 (its own range difference
+#   d_TP - d_TP); success / failure of the primary is in its t2 / t5 / t8 slots
+# no_dist=True (--no-dist, with --tdoa-state): the distance scalar is dropped (8 scalars): the primary slot already holds
+#   the same value (DS-TWR distance / 10, -1 if failed)
+RESID_SCALE = 10.0
+M_PER_TICK = DWT_TIME_UNIT * C
 POS_SCALE = 10.0
 
 class CustomEnv(gym.Env):
     """Episode = one location (cycled 1..12); step = choose (primary, leaf), draw a record of that primary."""
 
     def __init__(self, data_dir=DATA_DIR, locations=LOCATIONS, use_geom=True, all_leaves=False, use_best=False,
-                 real_drop=False, fail_memory=False, fail_mode='primary'):
+                 real_drop=False, fail_memory=False, fail_mode='primary', resid_state=False, tdoa_state=False,
+                 fail_aug=False, rel_tdoa=False, dist_clip=False, no_dist=False, rd_state=False, log_dist=False):
         super().__init__()
         data = load_locations(data_dir, locations)
         self.locations = [loc for loc in locations if loc in data]
@@ -53,12 +83,23 @@ class CustomEnv(gym.Env):
         self.real_drop = real_drop
         self.fail_memory = fail_memory or fail_mode == 'all'
         self.fail_mode = fail_mode
-        self.n_slot = N_SLOT + (1 if self.fail_memory else 0)
+        self.resid_state, self.tdoa_state = resid_state, tdoa_state
+        # fail_aug (--fail-aug): every step, each anchor other than the chosen primary that failed in the previous step
+        # (fail-memory slot -1 in the input state) also gets its 5 actions (as primary) with PRIMARY_FAIL, next state =
+        # a failed session of that primary (no messages, no distance, its failure marked); info['fail_aug']
+        self.fail_aug = fail_aug
+        self.rel_tdoa, self.dist_clip = rel_tdoa, dist_clip
+        self.rd_state = rd_state
+        self.log_dist = log_dist
+        self.no_dist = no_dist
+        self.n_scalar = N_SCALAR - (1 if no_dist else 0)
+        self.n_base = N_SLOT_RESID if resid_state else N_SLOT_TDOA if tdoa_state else N_SLOT
+        self.n_slot = self.n_base + (1 if self.fail_memory else 0)
         self.t, self.fail_last = 0, {}        # step index of the episode, {anchor: last step it failed as primary}
 
         self.action_list = [[p, l] for p in ANCHORS for l in ANCHORS if l != p]
         self.action_space = spaces.Discrete(len(self.action_list))
-        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(N_SCALAR + self.n_slot * len(ANCHORS),), dtype=np.float32)
+        self.observation_space = spaces.Box(low=-np.inf, high=np.inf, shape=(self.n_scalar + self.n_slot * len(ANCHORS),), dtype=np.float32)
 
         self.anchor_drop_prob = ANCHOR_DROP_PROB
         self.episode_count = 0
@@ -97,6 +138,10 @@ class CustomEnv(gym.Env):
 
     def _build_state(self, record, primary, azimuth):
         messages = record.get('messages', {})
+        if self.resid_state:
+            return self._build_state_resid(record, primary, azimuth)
+        if self.tdoa_state:
+            return self._build_state_tdoa(record, primary, azimuth)
         slots = []
         for a in ANCHORS:
             msg = [float(v) for v in messages.get(str(a), [])]
@@ -117,7 +162,69 @@ class CustomEnv(gym.Env):
             slots += [EMPTY if v == 0 else ((v - base) % UINT32) / TS_SCALE + 1.0 for v in ts]
         if self.fail_memory:                          # 5th slot per anchor: recent primary failure
             slots = [v for i, a in enumerate(ANCHORS) for v in slots[i * N_SLOT:(i + 1) * N_SLOT] + [self._fail_slot(a)]]
-        return np.array(self._scalars(azimuth, record.get('distance_m'), primary) + slots, dtype=np.float32)
+        return np.array(self._scalars_c(azimuth, record.get('distance_m'), primary) + slots, dtype=np.float32)
+
+    def _build_state_resid(self, record, primary, azimuth):
+        messages = record.get('messages', {})
+        pm = [float(v) for v in messages.get(str(primary), [])]
+        ok = len(pm) >= 5 and all(v > 0 for v in pm[:5])
+        slots = []
+        for a in ANCHORS:
+            if a == primary:
+                slots += [0.0, 0.0, 0.0] + [1.0 if ok else 0.0] * 4
+            else:
+                ts = ([float(v) for v in messages.get(str(a), [])] + [0.0] * 4)[:4]
+                flags = [1.0 if v != 0 else 0.0 for v in ts]
+                res = [0.0, 0.0, 0.0]
+                if ok:
+                    _, Da, _, Db, D2b = pm[:5]
+                    for k, delay in enumerate((Db, Da, D2b)):
+                        if ts[k] != 0 and ts[k + 1] != 0:
+                            res[k] = (((ts[k + 1] - ts[k]) % UINT32) - delay) * M_PER_TICK / RESID_SCALE
+                slots += res + flags
+            if self.fail_memory:
+                slots.append(self._fail_slot(a))
+        return np.array(self._scalars_c(azimuth, record.get('distance_m'), primary) + slots, dtype=np.float32)
+
+    def _build_state_tdoa(self, record, primary, azimuth):
+        messages = record.get('messages', {})
+        pm = [float(v) for v in messages.get(str(primary), [])]
+        ok = len(pm) >= 5 and all(v > 0 for v in pm[:5])
+        slots = []
+        for a in ANCHORS:
+            if a == primary:
+                d = record.get('distance_m')
+                if self.rd_state and self.log_dist:
+                    slots += [0.0] + [1.0 if ok else 0.0] * 3
+                elif self.rd_state:
+                    slots += [EMPTY if d is None or not ok else math.log10(max(d, 0.01))] + [1.0 if ok else 0.0] * 3
+                elif self.rel_tdoa:
+                    slots += [0.0 if ok else EMPTY] + [1.0 if ok else 0.0] * 3
+                else:
+                    if d is not None and self.dist_clip:
+                        d = min(d, DIST_CLIP_M)
+                    slots += [EMPTY if d is None or not ok else d / RESID_SCALE] + [1.0 if ok else 0.0] * 3
+            else:
+                ts = ([float(v) for v in messages.get(str(a), [])] + [0.0] * 3)[:3]
+                td = tdoa(messages, primary, a) if ok else None
+                if self.rd_state:
+                    d_tp = record.get('distance_m')
+                    (xp, yp), (xj, yj) = ANCHOR_POSITIONS[primary], ANCHOR_POSITIONS[a]
+                    rd = None if td is None or d_tp is None else (td + math.hypot(xj - xp, yj - yp) - d_tp) / RD_SCALE
+                    slots += [0.0 if rd is None else rd] + [1.0 if v != 0 else 0.0 for v in ts]
+                elif td is not None and self.rel_tdoa:
+                    d_tp = record.get('distance_m')
+                    (xp, yp), (xj, yj) = ANCHOR_POSITIONS[primary], ANCHOR_POSITIONS[a]
+                    d_pj = math.hypot(xj - xp, yj - yp)
+                    td = None if d_tp is None else (d_tp - td) / d_pj
+                    slots += [EMPTY if td is None else td] + [1.0 if v != 0 else 0.0 for v in ts]
+                else:
+                    if td is not None and self.dist_clip:
+                        td = min(td, DIST_CLIP_M)
+                    slots += [EMPTY if td is None else td / RESID_SCALE] + [1.0 if v != 0 else 0.0 for v in ts]
+            if self.fail_memory:
+                slots.append(self._fail_slot(a))
+        return np.array(self._scalars_c(azimuth, record.get('distance_m'), primary) + slots, dtype=np.float32)
 
     def _fail_slot(self, anchor):
         t = self.fail_last.get(anchor)
@@ -140,6 +247,14 @@ class CustomEnv(gym.Env):
                 self.fail_last[k] = self.t
             else:
                 self.fail_last.pop(k, None)
+
+    def _scalars_c(self, azimuth, dist, primary):
+        if self.dist_clip and dist is not None:
+            dist = min(dist, DIST_CLIP_M)
+        sc = self._scalars(azimuth, dist, primary)
+        if self.log_dist:
+            sc[2] = EMPTY if dist is None else math.log10(max(dist, 0.01))
+        return sc[:2] + sc[3:] if self.no_dist else sc
 
     @staticmethod
     def _scalars(azimuth, dist, primary):
@@ -178,6 +293,7 @@ class CustomEnv(gym.Env):
         primary on the same record, as if that leaf had been chosen. They are for training only: the tracking
         (prev_est, prev_azimuth) follows the chosen action."""
         primary, leaf = self.action_list[action_idx]
+        t0, fail_before = self.t, dict(self.fail_last)    # fail memory of the input state
 
         self.t += 1
         self.current_record = self._get_record(primary)
@@ -196,6 +312,18 @@ class CustomEnv(gym.Env):
                  self._build_state(self.current_record, primary, next_az(estimates[l][0])),
                  get_reward(self.current_record, (primary, l), estimates, self.use_geom, self.use_best)[0])
                 for l in estimates if l != leaf]
+
+        if self.fail_aug:
+            after, aug = self.fail_last, []
+            for a in ANCHORS:
+                if a == primary or fail_before.get(a) != t0:
+                    continue
+                self.fail_last = dict(fail_before)
+                self.fail_last[a] = self.t                 # a failed as primary in this step
+                s_fail = self._build_state({'messages': {}, 'distance_m': None}, a, prev_az)
+                aug += [(self.action_list.index([a, l]), s_fail, PRIMARY_FAIL) for l in ANCHORS if l != a]
+            self.fail_last = after
+            info['fail_aug'] = aug
 
         est = estimates[leaf][0]
         self.prev_azimuth = next_az(est)

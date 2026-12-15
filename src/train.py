@@ -45,7 +45,7 @@ class Trainer:
         self.env, self.log = env, log
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         def net():
-            return DQN_Transformer(N_SCALAR, N_ONEHOT, env.n_slot, [ANCHOR_POSITIONS[a] for a in ANCHORS],
+            return DQN_Transformer(env.n_scalar, N_ONEHOT, env.n_slot, [ANCHOR_POSITIONS[a] for a in ANCHORS],
                                    env.action_list).to(self.device)
         self.policy_net, self.target_net = net(), net()
         self.target_net.load_state_dict(self.policy_net.state_dict())
@@ -139,7 +139,8 @@ class Trainer:
 
                 next_state = torch.tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
                 self.memory.push(state, action, next_state, torch.tensor([reward], device=self.device))
-                for a, s, r in info.get('other_leaves', ()):            # --all-leaves: same primary, other leaves
+                for a, s, r in list(info.get('other_leaves', ())) + list(info.get('fail_aug', ())):
+                    # --all-leaves: same primary, other leaves; --fail-aug: just-failed anchors as primary -> PRIMARY_FAIL
                     self.memory.push(state, torch.tensor([[a]], device=self.device, dtype=torch.long),
                                      torch.tensor(s, dtype=torch.float32, device=self.device).unsqueeze(0),
                                      torch.tensor([r], device=self.device))
@@ -204,7 +205,8 @@ def model_paths(run, tag, seed):
 
 
 def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_drop=False, ft_episodes=FINETUNE_EPISODES,
-               fail_memory=False, fail_all=False):
+               fail_memory=False, fail_all=False, resid_state=False, tdoa_state=False, fail_aug=False,
+               rel_tdoa=False, dist_clip=False, no_dist=False, rd_state=False, log_dist=False):
     """One independent run: seeds python / numpy / torch / action sampling, fresh env, network, replay memory."""
     set_seed(seed)
     stamp = f"train{tag}_seed{seed}_{datetime.now():%Y%m%d_%H%M%S}"
@@ -217,12 +219,14 @@ def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_
         log_file.flush()
 
     env = CustomEnv(use_geom=use_geom, all_leaves=all_leaves, use_best=use_best, real_drop=real_drop,
-                    fail_memory=fail_memory, fail_mode='all' if fail_all else 'primary')
+                    fail_memory=fail_memory, fail_mode='all' if fail_all else 'primary', resid_state=resid_state,
+                    tdoa_state=tdoa_state, fail_aug=fail_aug, rel_tdoa=rel_tdoa, dist_clip=dist_clip,
+                    no_dist=no_dist, rd_state=rd_state, log_dist=log_dist)
     env.action_space.seed(seed)
     tr = Trainer(env, log)
     tr.seed = seed
     s1, s2 = model_paths(run, tag, seed)
-    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} real_drop={real_drop} fail_memory={env.fail_memory} fail_all={fail_all} memory={tr.memory_size}")
+    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} real_drop={real_drop} fail_memory={env.fail_memory} fail_all={fail_all} resid_state={resid_state} tdoa_state={tdoa_state} fail_aug={fail_aug} rel_tdoa={rel_tdoa} dist_clip={dist_clip} no_dist={no_dist} rd_state={rd_state} log_dist={log_dist} memory={tr.memory_size}")
 
     if os.path.exists(s1):
         tr.load(s1)
@@ -268,12 +272,31 @@ def main():
     ap.add_argument('--fail-memory-all', action='store_true',
                     help='state: 5th slot per anchor = recent failure as primary or leaf (-1 -> 0 over FAIL_MEMORY steps, '
                          'cleared on success; a failed primary marks only the primary). Implies --fail-memory')
+    ap.add_argument('--resid-state', action='store_true',
+                    help='state: per anchor 3 timing residuals vs the primary reply delays (Db, Da, D2b; m / 10) '
+                         '+ 4 reception flags, instead of the 4 normalized timestamps')
+    ap.add_argument('--tdoa-state', action='store_true',
+                    help='state: per anchor [TDoA (m) / 10, t2 / t5 / t8 received] instead of the 4 normalized timestamps')
+    ap.add_argument('--fail-aug', action='store_true',
+                    help='every step: anchors (not the chosen primary) that failed in the previous step (fail slot -1) '
+                         'also get their 5 actions as primary with PRIMARY_FAIL (next state = failed session)')
+    ap.add_argument('--log-dist-scalar', action='store_true',
+                    help='with --rd-state (no --no-dist): distance scalar log10(d) (failed -1), primary slot first value 0')
+    ap.add_argument('--rd-state', action='store_true',
+                    help='with --tdoa-state: leaf slot = range difference d_Tj - d_TP (= TDoA + d_Pj - D_t) / 2.5, none -> 0; '
+                         'primary slot = log10(DS-TWR distance in m) (not clipped)')
+    ap.add_argument('--rel-tdoa', action='store_true',
+                    help='with --tdoa-state: leaf value (D_t - TDoA) / d_Pj in [0, 2] (none -1) instead of TDoA / 10')
+    ap.add_argument('--dist-clip', action='store_true',
+                    help='distance scalar min(d, 10 m) / 10 instead of d / 10; with --tdoa-state also TDoA min(TDoA, 10 m) / 10')
+    ap.add_argument('--no-dist', action='store_true',
+                    help='with --tdoa-state: drop the distance scalar (the primary slot holds the same value)')
     ap.add_argument('--ft-episodes', type=int, default=FINETUNE_EPISODES, help=f'Stage 2 episodes (default {FINETUNE_EPISODES})')
     ap.add_argument('--jobs', type=int, default=1,
                     help='seeds trained at the same time in separate processes (server: 2 = number of vCPUs)')
     args = ap.parse_args()
     tag = '_wo_rgeom' if args.no_geom else ''
-    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best, args.real_drop, args.ft_episodes, args.fail_memory, args.fail_memory_all) for s in args.seeds]
+    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best, args.real_drop, args.ft_episodes, args.fail_memory, args.fail_memory_all, args.resid_state, args.tdoa_state, args.fail_aug, args.rel_tdoa, args.dist_clip, args.no_dist, args.rd_state, args.log_dist_scalar) for s in args.seeds]
     if args.jobs > 1:
         # one CPU thread per process (least_squares + torch), otherwise the processes compete for the same cores
         for v in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
