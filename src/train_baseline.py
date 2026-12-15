@@ -115,12 +115,13 @@ def open_log(run, seed, prefix='train'):
     return log, f, os.path.join(log_dir, stamp)
 
 
-def train_dqn_seed(run, seed, net, gamma, all_leaves, real_drop=False, fail_memory=False, fail_all=False):
+def train_dqn_seed(run, seed, net, gamma, all_leaves, real_drop=False, fail_memory=False, fail_all=False,
+                   tdoa_state=False, rd_state=False, log_dist=False):
     """As train.train_seed (default reward, R_geom on), with BaselineTrainer."""
     set_seed(seed)
     log, log_file, stamp_path = open_log(run, seed)
     env = CustomEnv(all_leaves=all_leaves, real_drop=real_drop, fail_memory=fail_memory,
-                    fail_mode='all' if fail_all else 'primary')
+                    fail_mode='all' if fail_all else 'primary', tdoa_state=tdoa_state, rd_state=rd_state, log_dist=log_dist)
     env.action_space.seed(seed)
     tr = BaselineTrainer(env, log, net, gamma)
     tr.seed = seed
@@ -128,7 +129,7 @@ def train_dqn_seed(run, seed, net, gamma, all_leaves, real_drop=False, fail_memo
     n_params = sum(p.numel() for p in tr.policy_net.parameters())
     log(f"run={run} seed={seed} device={tr.device} net={net} params={n_params} gamma={gamma} "
         f"all_leaves={all_leaves} use_best={env.use_best} real_drop={real_drop} fail_memory={env.fail_memory} fail_all={fail_all} "
-        f"memory={tr.memory_size}")
+        f"tdoa_state={tdoa_state} rd_state={rd_state} log_dist={log_dist} memory={tr.memory_size}")
     if os.path.exists(s1):
         tr.load(s1)
         log(f"Stage 1 skipped. Loaded {os.path.basename(s1)}")
@@ -204,11 +205,13 @@ def label_table(run, log, workers, real_drop=False):
     return {(int(l), str(m)): int(a) for l, m, a in zip(loc_a, mask_a, labels)}
 
 
-def collect_states(seed, labels, log, real_drop=False, fail_memory=False, fail_all=False):
+def collect_states(seed, labels, log, real_drop=False, fail_memory=False, fail_all=False, tdoa_state=False,
+                   rd_state=False, log_dist=False):
     """States of the env under uniformly random actions; label = a*(location, drop mask) of the step.
     real_drop: drop episodes draw 0-4 dropped anchors uniformly, leaves [t2, 0, t8, 0]; fail_memory: 39-dim states."""
     set_seed(seed)
-    env = CustomEnv(real_drop=real_drop, fail_memory=fail_memory, fail_mode='all' if fail_all else 'primary')
+    env = CustomEnv(real_drop=real_drop, fail_memory=fail_memory, fail_mode='all' if fail_all else 'primary',
+                    tdoa_state=tdoa_state, rd_state=rd_state, log_dist=log_dist)
     env.action_space.seed(seed)
     X, y, meta = [], [], []
     for n_ep, drop in ((SUP_EPISODES_NODROP, 0.0), (SUP_EPISODES_DROP, FINETUNE_DROP_PROB)):
@@ -228,16 +231,18 @@ def collect_states(seed, labels, log, real_drop=False, fail_memory=False, fail_a
 
 
 def train_supervised_seed(run, seed, labels, epochs, holdout=False, real_drop=False, fail_memory=False,
-                          fail_all=False):
+                          fail_all=False, tdoa_state=False, rd_state=False, log_dist=False):
     fail_memory = fail_memory or fail_all
     log, log_file, stamp_path = open_log(run, seed, 'holdout' if holdout else 'train')
-    log(f"real_drop={real_drop} fail_memory={fail_memory} fail_all={fail_all}")
-    X, y, meta = collect_states(seed, labels, log, real_drop, fail_memory, fail_all)
+    log(f"real_drop={real_drop} fail_memory={fail_memory} fail_all={fail_all} tdoa_state={tdoa_state} "
+        f"rd_state={rd_state} log_dist={log_dist}")
+    X, y, meta = collect_states(seed, labels, log, real_drop, fail_memory, fail_all, tdoa_state, rd_state, log_dist)
     pd.DataFrame(meta, columns=['location', 'drop_mask', 'drop_prob']).assign(label=y).to_csv(
         f"{stamp_path}_states_meta.csv", index=False)
     if holdout:
         log(f"held-out states: seed {seed + HOLDOUT_SEED}")
-        Xh, yh, _ = collect_states(seed + HOLDOUT_SEED, labels, log, real_drop, fail_memory, fail_all)
+        Xh, yh, _ = collect_states(seed + HOLDOUT_SEED, labels, log, real_drop, fail_memory, fail_all, tdoa_state,
+                                   rd_state, log_dist)
     set_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     actions = CustomEnv(locations=[1]).action_list
@@ -295,6 +300,9 @@ def main():
     ap.add_argument('--fail-memory', action='store_true', help='5th slot per anchor: recent primary failure')
     ap.add_argument('--fail-memory-all', action='store_true',
                     help='5th slot per anchor: recent primary or leaf failure (-1 -> 0 over FAIL_MEMORY, 0 on success)')
+    ap.add_argument('--tdoa-state', action='store_true', help='as train.py --tdoa-state')
+    ap.add_argument('--rd-state', action='store_true', help='as train.py --rd-state (with --tdoa-state)')
+    ap.add_argument('--log-dist-scalar', action='store_true', help='as train.py --log-dist-scalar (with --rd-state)')
     ap.add_argument('--jobs', type=int, default=1, help='DQN: seeds in parallel; --supervised: label-table workers')
     args = ap.parse_args()
 
@@ -307,11 +315,11 @@ def main():
         labels = label_table(args.run, print, max(args.jobs, 1), args.real_drop)
         for s in args.seeds:
             train_supervised_seed(args.run, s, labels, args.epochs, args.holdout, args.real_drop, args.fail_memory,
-                                  args.fail_memory_all)
+                                  args.fail_memory_all, args.tdoa_state, args.rd_state, args.log_dist_scalar)
         return
 
     jobs = [(args.run, s, args.net, args.gamma, args.all_leaves, args.real_drop, args.fail_memory,
-             args.fail_memory_all) for s in args.seeds]
+             args.fail_memory_all, args.tdoa_state, args.rd_state, args.log_dist_scalar) for s in args.seeds]
     if args.jobs > 1:
         with ProcessPoolExecutor(args.jobs, mp_context=mp.get_context('spawn')) as ex:
             for f in [ex.submit(train_dqn_worker, *j) for j in jobs]:
