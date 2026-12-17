@@ -65,7 +65,8 @@ class CustomEnv(gym.Env):
 
     def __init__(self, data_dir=DATA_DIR, locations=LOCATIONS, use_geom=True, all_leaves=False, use_best=False,
                  real_drop=False, fail_memory=False, fail_mode='primary', resid_state=False, tdoa_state=False,
-                 fail_aug=False, rel_tdoa=False, dist_clip=False, no_dist=False, rd_state=False, log_dist=False):
+                 fail_aug=False, rel_tdoa=False, dist_clip=False, no_dist=False, rd_state=False, log_dist=False,
+                 fail_zero=False):
         super().__init__()
         data = load_locations(data_dir, locations)
         self.locations = [loc for loc in locations if loc in data]
@@ -83,6 +84,8 @@ class CustomEnv(gym.Env):
         self.real_drop = real_drop
         self.fail_memory = fail_memory or fail_mode == 'all'
         self.fail_mode = fail_mode
+        # fail_zero (--fail-memory-zero, ablation w/o failure history): the 5th slot is kept (same input size) but always 0
+        self.fail_zero = fail_zero
         self.resid_state, self.tdoa_state = resid_state, tdoa_state
         # fail_aug (--fail-aug): every step, each anchor other than the chosen primary that failed in the previous step
         # (fail-memory slot -1 in the input state) also gets its 5 actions (as primary) with PRIMARY_FAIL, next state =
@@ -228,6 +231,8 @@ class CustomEnv(gym.Env):
 
     def _fail_slot(self, anchor):
         t = self.fail_last.get(anchor)
+        if self.fail_zero:
+            return 0.0
         v = 0.0 if t is None else max(0.0, 1.0 - (self.t - t) / FAIL_MEMORY)
         return -v if self.fail_mode == 'all' else v
 

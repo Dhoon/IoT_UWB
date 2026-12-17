@@ -20,6 +20,7 @@ import math
 import multiprocessing as mp
 import os
 import random
+import shutil
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 
@@ -206,7 +207,8 @@ def model_paths(run, tag, seed):
 
 def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_drop=False, ft_episodes=FINETUNE_EPISODES,
                fail_memory=False, fail_all=False, resid_state=False, tdoa_state=False, fail_aug=False,
-               rel_tdoa=False, dist_clip=False, no_dist=False, rd_state=False, log_dist=False):
+               rel_tdoa=False, dist_clip=False, no_dist=False, rd_state=False, log_dist=False, fail_zero=False,
+               s1_episodes=EPISODES, no_ft=False):
     """One independent run: seeds python / numpy / torch / action sampling, fresh env, network, replay memory."""
     set_seed(seed)
     stamp = f"train{tag}_seed{seed}_{datetime.now():%Y%m%d_%H%M%S}"
@@ -221,29 +223,37 @@ def train_seed(run, seed, use_geom, tag, all_leaves=False, use_best=False, real_
     env = CustomEnv(use_geom=use_geom, all_leaves=all_leaves, use_best=use_best, real_drop=real_drop,
                     fail_memory=fail_memory, fail_mode='all' if fail_all else 'primary', resid_state=resid_state,
                     tdoa_state=tdoa_state, fail_aug=fail_aug, rel_tdoa=rel_tdoa, dist_clip=dist_clip,
-                    no_dist=no_dist, rd_state=rd_state, log_dist=log_dist)
+                    no_dist=no_dist, rd_state=rd_state, log_dist=log_dist, fail_zero=fail_zero)
     env.action_space.seed(seed)
     tr = Trainer(env, log)
     tr.seed = seed
     s1, s2 = model_paths(run, tag, seed)
-    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} real_drop={real_drop} fail_memory={env.fail_memory} fail_all={fail_all} resid_state={resid_state} tdoa_state={tdoa_state} fail_aug={fail_aug} rel_tdoa={rel_tdoa} dist_clip={dist_clip} no_dist={no_dist} rd_state={rd_state} log_dist={log_dist} memory={tr.memory_size}")
+    log(f"run={run} seed={seed} device={tr.device} all_leaves={all_leaves} use_best={use_best} real_drop={real_drop} fail_memory={env.fail_memory} fail_all={fail_all} resid_state={resid_state} tdoa_state={tdoa_state} fail_aug={fail_aug} rel_tdoa={rel_tdoa} dist_clip={dist_clip} no_dist={no_dist} rd_state={rd_state} log_dist={log_dist} fail_zero={fail_zero} s1_episodes={s1_episodes} no_ft={no_ft} memory={tr.memory_size}")
 
     if os.path.exists(s1):
         tr.load(s1)
         log(f"Stage 1 skipped. Loaded {os.path.basename(s1)}")
     else:
         log('=' * 60)
-        log(f"Stage 1 | seed={seed} episodes={EPISODES} drop={env.anchor_drop_prob} lr={LR} locations={env.locations}")
+        log(f"Stage 1 | seed={seed} episodes={s1_episodes} drop={env.anchor_drop_prob} lr={LR} locations={env.locations}")
         log('=' * 60)
-        tr.run(EPISODES, 'S1', s1)
+        tr.run(s1_episodes, 'S1', s1)
         log(f"Stage 1 complete. Best model in {os.path.basename(s1)}")
+
+    if no_ft:      # ablation w/o anchor-drop fine-tuning: no Stage 2; the Stage 1 model is also saved as the final model
+        shutil.copy(s1, s2)
+        log(f"Stage 2 skipped (--no-ft). {os.path.basename(s1)} copied to {os.path.basename(s2)}")
+        pd.DataFrame(tr.history).to_csv(os.path.join(log_dir, f"{stamp}_episodes.csv"), index=False, float_format='%.4f')
+        log_file.close()
+        env.close()
+        return
 
     tr.start_finetune()
     log('=' * 60)
     drop = 'uniform 0-4 anchors, leaf [t2, 0, t8, 0]' if real_drop else FINETUNE_DROP_PROB
     log(f"Stage 2 | seed={seed} episodes={ft_episodes} drop={drop} lr={FINETUNE_LR}")
     log('=' * 60)
-    tr.run(ft_episodes, 'S2', s2, offset=EPISODES)
+    tr.run(ft_episodes, 'S2', s2, offset=s1_episodes)
     log(f"Stage 2 complete. Best model in {os.path.basename(s2)}")
 
     pd.DataFrame(tr.history).to_csv(os.path.join(log_dir, f"{stamp}_episodes.csv"), index=False, float_format='%.4f')
@@ -291,12 +301,17 @@ def main():
                     help='distance scalar min(d, 10 m) / 10 instead of d / 10; with --tdoa-state also TDoA min(TDoA, 10 m) / 10')
     ap.add_argument('--no-dist', action='store_true',
                     help='with --tdoa-state: drop the distance scalar (the primary slot holds the same value)')
+    ap.add_argument('--fail-memory-zero', action='store_true',
+                    help='ablation w/o failure history: with --fail-memory(-all), the 5th slot is kept but always 0')
+    ap.add_argument('--s1-episodes', type=int, default=EPISODES, help=f'Stage 1 episodes (default {EPISODES})')
+    ap.add_argument('--no-ft', action='store_true',
+                    help='ablation w/o anchor-drop fine-tuning: Stage 1 only (use --s1-episodes 800 for the same budget)')
     ap.add_argument('--ft-episodes', type=int, default=FINETUNE_EPISODES, help=f'Stage 2 episodes (default {FINETUNE_EPISODES})')
     ap.add_argument('--jobs', type=int, default=1,
                     help='seeds trained at the same time in separate processes (server: 2 = number of vCPUs)')
     args = ap.parse_args()
     tag = '_wo_rgeom' if args.no_geom else ''
-    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best, args.real_drop, args.ft_episodes, args.fail_memory, args.fail_memory_all, args.resid_state, args.tdoa_state, args.fail_aug, args.rel_tdoa, args.dist_clip, args.no_dist, args.rd_state, args.log_dist_scalar) for s in args.seeds]
+    jobs = [(args.run, s, not args.no_geom, tag, args.all_leaves, args.best, args.real_drop, args.ft_episodes, args.fail_memory, args.fail_memory_all, args.resid_state, args.tdoa_state, args.fail_aug, args.rel_tdoa, args.dist_clip, args.no_dist, args.rd_state, args.log_dist_scalar, args.fail_memory_zero, args.s1_episodes, args.no_ft) for s in args.seeds]
     if args.jobs > 1:
         # one CPU thread per process (least_squares + torch), otherwise the processes compete for the same cores
         for v in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
